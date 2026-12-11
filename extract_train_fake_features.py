@@ -1,0 +1,109 @@
+"""Frozen PE blur trajectories for disjoint DRCT train2017 development samples."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+
+BASE = Path("/root/saysee_pe_v7")
+ROOT = BASE / "drct_v1"
+sys.path.insert(0, str(BASE / "code"))
+from extract_fresh import gpu_guard, load, sequence  # noqa: E402
+
+GROUPS = (
+    "ldm-text2im-large-256", "stable-diffusion-v1-4",
+    "stable-diffusion-2-1", "stable-diffusion-xl-base-1.0",
+)
+PE_SHA = "516a20fb30394cc8080344c32d7e49e0e575cf2c6d141977207bf94b3bec192f"
+
+
+def sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def atomic_json(path: Path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(path.suffix + ".part")
+    partial.write_text(json.dumps(value, indent=2))
+    partial.replace(path)
+
+
+def extract(model, group: str):
+    manifest = ROOT / "manifests" / f"train_fake_{group}.json"
+    status = json.loads(manifest.with_suffix(".status.json").read_text())
+    rows = json.loads(manifest.read_text())
+    if (len(rows) != 512 or not status["complete"] or status["manifest_sha256"] != sha(manifest)
+            or any(row["label"] != 1 or row["subset"] != group for row in rows)):
+        raise ValueError(f"Unverified DRCT train fake manifest: {group}")
+    output = ROOT / "features" / f"train_fake_{group}"
+    output.mkdir(parents=True, exist_ok=True)
+    config = {
+        "model": "PE-Core-G14-448", "checkpoint_sha256": PE_SHA,
+        "manifest_sha256": sha(manifest), "extract_sha256": sha(Path(__file__)),
+        "extract_core_sha256": sha(BASE / "code/extract_fresh.py"),
+        "preprocess_sha256": sha(BASE / "code/preprocess.py"),
+        "gaussian_sha256": sha(BASE / "code/trajectory_core.py"),
+        "precision": "FP16_encoder_FP32_Gaussian_and_normalization_no_TF32",
+        "physical_order": [0, 1, 2, 3, 4],
+        "crop_pooling": "mean_5_unit_crops_no_postnorm", "batch": 32,
+        "development_only": True,
+    }
+    config_path = output / "config.json"
+    if config_path.exists() and json.loads(config_path.read_text()) != config:
+        raise ValueError(f"Train fake PE feature configuration changed: {group}")
+    atomic_json(config_path, config)
+    fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    for start in range(0, len(rows), 64):
+        end = min(start + 64, len(rows))
+        shard = output / f"{start:07d}.npz"
+        receipt_path = shard.with_suffix(".json")
+        if shard.is_file() and receipt_path.is_file():
+            receipt = json.loads(receipt_path.read_text())
+            if (receipt.get("fingerprint") != fingerprint or receipt.get("count") != end - start
+                    or receipt.get("sha256") != sha(shard)):
+                raise ValueError(f"Train fake PE shard differs: {group} {start}")
+        else:
+            gpu_guard()
+            try:
+                values = sequence(model, rows[start:end], amp=True, batch=32)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                values = sequence(model, rows[start:end], amp=True, batch=8)
+            if values.shape != (end - start, 5, 1280) or not np.isfinite(values).all():
+                raise ValueError(f"Invalid train fake PE trajectory: {group} {start}")
+            partial = shard.with_suffix(".part")
+            with partial.open("wb") as stream:
+                np.savez(stream, z=values, indices=np.arange(start, end))
+            partial.replace(shard)
+            atomic_json(receipt_path, {"fingerprint": fingerprint,
+                                       "count": end - start, "sha256": sha(shard)})
+        atomic_json(output / "progress.json", {"complete": end == len(rows),
+                                                "completed": end, "total": len(rows),
+                                                "group": f"train_fake_{group}"})
+        print("TRAIN_FAKE_PE_EXTRACTED", group, end, len(rows), flush=True)
+
+
+def main():
+    torch.set_num_threads(4)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    gpu_guard()
+    model = load()
+    model.visual.cuda()
+    for group in GROUPS:
+        extract(model, group)
+
+
+if __name__ == "__main__":
+    main()
